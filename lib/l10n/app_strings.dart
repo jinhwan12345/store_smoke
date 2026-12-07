@@ -1,6 +1,7 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import '../models/smoking_area.dart';
+import 'korean_english_converter.dart';
 
 enum AppLanguage { ko, en }
 
@@ -140,16 +141,43 @@ class AppStrings {
       : '출처: 공공데이터포털 전국금연구역표준데이터 (공공누리 제1유형: 출처표시)';
   String get confirmButton => isEnglish ? 'Got it!' : '확인했어요!';
 
-  /// DB에 구역명이 비어 있어 기본 한글 이름이 들어간 경우 영문 모드에서 영어로 표시
+  /// 구역명 표시 (영어 모드에서는 로컬 키워드·로마자 변환 적용)
   String displayAreaName(SmokingArea area) {
-    if (!isEnglish) return area.name;
     final trimmed = area.name.trim();
+    if (!isEnglish) return area.name;
     if (trimmed.isEmpty || trimmed == '지정 금연구역') {
       return defaultNonSmokingName;
     }
     if (trimmed == '지정 흡연구역') {
       return defaultSmokingName;
     }
-    return area.name;
+    return KoreanEnglishConverter.toEnglishAreaName(trimmed);
+  }
+
+  /// 영어 모드에서 영문 구역명 아래 병기할 한글 원문 (변환 결과가 원문과 다를 때만)
+  String? originalKoreanAreaName(SmokingArea area) {
+    if (!isEnglish) return null;
+    final trimmed = area.name.trim();
+    if (trimmed.isEmpty ||
+        trimmed == '지정 금연구역' ||
+        trimmed == '지정 흡연구역' ||
+        !KoreanEnglishConverter.hasHangul(trimmed)) {
+      return null;
+    }
+    return trimmed;
+  }
+
+  /// 도로명주소 표시 (영어 모드에서는 공식 영문주소 포맷으로 로컬 변환)
+  String displayRoadAddress(SmokingArea area) {
+    if (!area.hasRoadAddress) return noRoadAddress;
+    if (!isEnglish) return area.roadAddress;
+    return KoreanEnglishConverter.toEnglishAddress(area.roadAddress);
+  }
+
+  /// 지번주소 표시 (영어 모드에서는 영문 포맷으로 로컬 변환)
+  String displayLotAddress(SmokingArea area) {
+    if (!area.hasLotAddress) return noLotAddress;
+    if (!isEnglish) return area.lotAddress;
+    return KoreanEnglishConverter.toEnglishAddress(area.lotAddress);
   }
 }

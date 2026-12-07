@@ -37,8 +37,12 @@ class AreaDetailSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final isNonSmoking = area.isNonSmoking;
-    final roadAddr = area.hasRoadAddress ? area.roadAddress : s.noRoadAddress;
-    final lotAddr = area.hasLotAddress ? area.lotAddress : s.noLotAddress;
+    final roadAddr = s.displayRoadAddress(area);
+    final lotAddr = s.displayLotAddress(area);
+    final koreanOriginalName = s.originalKoreanAreaName(area);
+    // 영어 모드에서는 도로명주소가 있을 때 불필요한 지번 카드를 생략해 가독성 유지
+    final showRoadCard = area.hasRoadAddress || !area.hasLotAddress;
+    final showLotCard = area.hasLotAddress && (!s.isEnglish || !area.hasRoadAddress);
 
     final themeColor = isNonSmoking ? SketchColors.noSmokeRed : SketchColors.smokeAmber;
     final badgeFill = isNonSmoking ? SketchColors.noSmokeFill : SketchColors.smokeFill;
@@ -115,12 +119,28 @@ class AreaDetailSheet extends StatelessWidget {
                             ),
                             const SizedBox(width: 12),
                             Expanded(
-                              child: Text(
-                                s.displayAreaName(area),
-                                style: SketchTextStyles.title(
-                                  size: 22,
-                                  color: SketchColors.ink,
-                                ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    s.displayAreaName(area),
+                                    style: SketchTextStyles.title(
+                                      size: 22,
+                                      color: SketchColors.ink,
+                                    ),
+                                  ),
+                                  if (koreanOriginalName != null) ...[
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      koreanOriginalName,
+                                      style: SketchTextStyles.body(
+                                        size: 13.5,
+                                        color: SketchColors.inkMuted,
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -197,7 +217,7 @@ class AreaDetailSheet extends StatelessWidget {
                           ),
 
                         // 1. 도로명 주소 메모 카드
-                        if (area.hasRoadAddress || !area.hasLotAddress)
+                        if (showRoadCard)
                           _buildAddressCard(
                             context: context,
                             s: s,
@@ -205,16 +225,19 @@ class AreaDetailSheet extends StatelessWidget {
                             badgeColor: SketchColors.blueFill,
                             badgeBorderColor: SketchColors.bluePen,
                             address: roadAddr,
+                            subtitle: s.isEnglish && area.hasRoadAddress
+                                ? area.roadAddress
+                                : null,
                             canCopy: area.hasRoadAddress,
                             copyLabel: s.copyLabelRoad,
                             seed: 81,
                           ),
 
-                        if (area.hasRoadAddress && area.hasLotAddress)
+                        if (showRoadCard && showLotCard)
                           const SizedBox(height: 8),
 
                         // 2. 지번 주소 메모 카드
-                        if (area.hasLotAddress)
+                        if (showLotCard)
                           _buildAddressCard(
                             context: context,
                             s: s,
@@ -222,6 +245,9 @@ class AreaDetailSheet extends StatelessWidget {
                             badgeColor: SketchColors.safeFill,
                             badgeBorderColor: SketchColors.tealPen,
                             address: lotAddr,
+                            subtitle: s.isEnglish && area.hasLotAddress
+                                ? area.lotAddress
+                                : null,
                             canCopy: true,
                             copyLabel: s.copyLabelLot,
                             seed: 82,
@@ -359,6 +385,7 @@ class AreaDetailSheet extends StatelessWidget {
     required Color badgeColor,
     required Color badgeBorderColor,
     required String address,
+    String? subtitle,
     required bool canCopy,
     required String copyLabel,
     required int seed,
@@ -394,13 +421,29 @@ class AreaDetailSheet extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(
-              address,
-              style: SketchTextStyles.body(
-                size: 15.5,
-                color: canCopy ? SketchColors.ink : SketchColors.inkLight,
-                weight: FontWeight.w700,
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  address,
+                  style: SketchTextStyles.body(
+                    size: 15.5,
+                    color: canCopy ? SketchColors.ink : SketchColors.inkLight,
+                    weight: FontWeight.w700,
+                  ),
+                ),
+                if (subtitle != null && subtitle.trim().isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: SketchTextStyles.body(
+                      size: 12.5,
+                      color: SketchColors.inkMuted,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
           if (canCopy)
