@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../l10n/app_strings.dart';
 import '../models/smoking_area.dart';
 import '../theme/sketch_theme.dart';
 import 'sketch_widgets.dart';
@@ -21,11 +22,11 @@ class AreaDetailSheet extends StatelessWidget {
     return '${meters.toInt()}m';
   }
 
-  void _copyToClipboard(BuildContext context, String text, String label) {
+  void _copyToClipboard(BuildContext context, AppStrings s, String text, String label) {
     Clipboard.setData(ClipboardData(text: text));
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('$label(이)가 클립보드에 복사됐어요!'),
+        content: Text(s.copiedMessage(label)),
         duration: const Duration(seconds: 2),
         behavior: SnackBarBehavior.floating,
       ),
@@ -34,9 +35,10 @@ class AreaDetailSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final isNonSmoking = area.isNonSmoking;
-    final roadAddr = area.hasRoadAddress ? area.roadAddress : '도로명주소 정보 없음';
-    final lotAddr = area.hasLotAddress ? area.lotAddress : '지번주소 정보 없음';
+    final roadAddr = area.hasRoadAddress ? area.roadAddress : s.noRoadAddress;
+    final lotAddr = area.hasLotAddress ? area.lotAddress : s.noLotAddress;
 
     final themeColor = isNonSmoking ? SketchColors.noSmokeRed : SketchColors.smokeAmber;
     final badgeFill = isNonSmoking ? SketchColors.noSmokeFill : SketchColors.smokeFill;
@@ -114,7 +116,7 @@ class AreaDetailSheet extends StatelessWidget {
                             const SizedBox(width: 12),
                             Expanded(
                               child: Text(
-                                area.name,
+                                s.displayAreaName(area),
                                 style: SketchTextStyles.title(
                                   size: 22,
                                   color: SketchColors.ink,
@@ -138,7 +140,7 @@ class AreaDetailSheet extends StatelessWidget {
                                   vertical: 4,
                                 ),
                                 child: Text(
-                                  isNonSmoking ? '금연구역' : '흡연구역',
+                                  isNonSmoking ? s.badgeNonSmoking : s.badgeSmoking,
                                   style: SketchTextStyles.label(
                                     size: 14.5,
                                     color: isNonSmoking
@@ -180,7 +182,7 @@ class AreaDetailSheet extends StatelessWidget {
                                   const SizedBox(width: 10),
                                   Expanded(
                                     child: Text(
-                                      '여기는 지정 금연구역이에요! 흡연 시 과태료(최대 10만원)가 부과될 수 있어요.',
+                                      s.nonSmokingWarning,
                                       style: SketchTextStyles.body(
                                         size: 15,
                                         color: SketchColors.noSmokeDark,
@@ -198,12 +200,13 @@ class AreaDetailSheet extends StatelessWidget {
                         if (area.hasRoadAddress || !area.hasLotAddress)
                           _buildAddressCard(
                             context: context,
-                            badgeLabel: '도로명',
+                            s: s,
+                            badgeLabel: s.badgeRoad,
                             badgeColor: SketchColors.blueFill,
                             badgeBorderColor: SketchColors.bluePen,
                             address: roadAddr,
                             canCopy: area.hasRoadAddress,
-                            copyLabel: '도로명주소',
+                            copyLabel: s.copyLabelRoad,
                             seed: 81,
                           ),
 
@@ -214,12 +217,13 @@ class AreaDetailSheet extends StatelessWidget {
                         if (area.hasLotAddress)
                           _buildAddressCard(
                             context: context,
-                            badgeLabel: '지번',
+                            s: s,
+                            badgeLabel: s.badgeLot,
                             badgeColor: SketchColors.safeFill,
                             badgeBorderColor: SketchColors.tealPen,
                             address: lotAddr,
                             canCopy: true,
-                            copyLabel: '지번주소',
+                            copyLabel: s.copyLabelLot,
                             seed: 82,
                           ),
 
@@ -235,7 +239,7 @@ class AreaDetailSheet extends StatelessWidget {
                           children: [
                             if (distanceInMeters != null)
                               HighlighterText(
-                                text: '${_formatDistance(distanceInMeters!)} 거리',
+                                text: s.distanceAway(_formatDistance(distanceInMeters!)),
                                 highlightColor: SketchColors.smokeYellow,
                                 style: SketchTextStyles.label(
                                   size: 17,
@@ -243,7 +247,7 @@ class AreaDetailSheet extends StatelessWidget {
                                 ),
                               ),
                             Text(
-                              '• 유효 반경 ${area.radius.toInt()}m',
+                              s.effectiveRadius(area.radius.toInt()),
                               style: SketchTextStyles.body(
                                 size: 15.5,
                                 color: SketchColors.ink,
@@ -260,7 +264,7 @@ class AreaDetailSheet extends StatelessWidget {
                               ),
                             if (area.refDate.isNotEmpty)
                               Text(
-                                '· 기준일 ${area.refDate}',
+                                s.refDate(area.refDate),
                                 style: SketchTextStyles.body(
                                   size: 14,
                                   color: SketchColors.inkLight,
@@ -293,7 +297,7 @@ class AreaDetailSheet extends StatelessWidget {
                                 const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
-                                    '출처: 공공데이터포털 전국금연구역표준데이터 (공공누리 제1유형: 출처표시)',
+                                    s.publicDataSource,
                                     style: SketchTextStyles.body(
                                       size: 12.5,
                                       color: SketchColors.inkMuted,
@@ -326,7 +330,7 @@ class AreaDetailSheet extends StatelessWidget {
                                 ),
                                 const SizedBox(width: 8),
                                 Text(
-                                  '확인했어요!',
+                                  s.confirmButton,
                                   style: SketchTextStyles.title(
                                     size: 20,
                                     color: SketchColors.ink,
@@ -350,6 +354,7 @@ class AreaDetailSheet extends StatelessWidget {
 
   Widget _buildAddressCard({
     required BuildContext context,
+    required AppStrings s,
     required String badgeLabel,
     required Color badgeColor,
     required Color badgeBorderColor,
@@ -400,9 +405,9 @@ class AreaDetailSheet extends StatelessWidget {
           ),
           if (canCopy)
             Tooltip(
-              message: '$copyLabel 복사',
+              message: s.copyTooltip(copyLabel),
               child: GestureDetector(
-                onTap: () => _copyToClipboard(context, address, copyLabel),
+                onTap: () => _copyToClipboard(context, s, address, copyLabel),
                 child: MouseRegion(
                   cursor: SystemMouseCursors.click,
                   child: Padding(

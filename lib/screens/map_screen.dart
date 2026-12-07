@@ -1,9 +1,15 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:flutter_naver_map/flutter_naver_map.dart';
 import 'package:latlong2/latlong.dart' hide Path;
 import 'package:geolocator/geolocator.dart';
+import '../l10n/app_strings.dart';
+import '../main.dart' show isNaverMapInitialized;
 import '../models/district_region.dart';
 import '../models/smoking_area.dart';
 import '../services/location_service.dart';
@@ -33,16 +39,25 @@ class MapScreen extends StatefulWidget {
 
 class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMixin {
   final MapController _mapController = MapController();
+  NaverMapController? _naverMapController;
   final SmokingAreaService _areaService = SmokingAreaService();
 
-  // 줌 단계별 표시 기준
-  // - 11.0 미만: 17개 광역시·도 통합 클러스터 배지
-  // - 11.0 이상 ~ 15.0 미만: 229개 시·군·구 클러스터 배지
-  // - 15.0 이상: 개별 흡연구역 / 금연구역 마커
-  static const double kMinDistrictZoom = 11.0;
-  static const double kMinAreaZoom = 15.0;
+  // 모바일(Android/iOS)에서는 네이버 지도, 웹/데스크톱에서는 기존 OSM 지도로 자동 분기
+  bool get _useNaverMap =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) &&
+      isNaverMapInitialized;
 
-  // 종이 지도처럼 아주 살짝 따뜻한 톤을 입히는 컬러 매트릭스 (가독성 유지)
+  // 줌 단계별 표시 기준 (네이버 지도는 OSM 대비 약 1단계 낮은 줌 스케일)
+  // - _minDistrictZoom 미만: 17개 광역시·도 통합 클러스터 배지
+  // - _minDistrictZoom 이상 ~ _minAreaZoom 미만: 229개 시·군·구 클러스터 배지
+  // - _minAreaZoom 이상: 개별 흡연구역 / 금연구역 마커
+  double get _minDistrictZoom => _useNaverMap ? 10.0 : 11.0;
+  double get _minAreaZoom => _useNaverMap ? 14.0 : 15.0;
+  double get _initialZoom => _useNaverMap ? 16.0 : 17.0;
+
+  // 종이 지도처럼 아주 살짝 따뜻한 톤을 입히는 컬러 매트릭스 (OSM 웹 폴백 전용)
   static const ColorFilter _warmPaperMapFilter = ColorFilter.matrix(<double>[
     0.98, 0.02, 0.00, 0, 4,
     0.01, 0.96, 0.01, 0, 2,
@@ -72,11 +87,20 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
   LocationCheckResult? _checkResult;
   bool _isLoading = true;
   double _currentRotation = 0.0;
-  double _currentZoom = 17.0;
+  late double _currentZoom;
 
   AreaFilterType _currentFilter = AreaFilterType.all;
   Timer? _boundsDebounceTimer;
   int _viewportFetchSeq = 0; // 빠른 지도 이동 시 이전 느린 응답이 최신 화면을 덮어쓰는 것 방지
+
+  // 네이버 지도 전용 오버레이 아이콘 캐시 & 동기화 시퀀스
+  ui.Image? _smokeUiImage;
+  ui.Image? _noSmokeUiImage;
+  final Map<String, NOverlayImage> _baseNaverIcons = {};
+  final Map<String, NOverlayImage> _clusterNaverIconCache = {};
+  int _naverOverlaySyncSeq = 0;
+  bool _naverOverlaySyncScheduled = false;
+  bool _isReadingNaverBearing = false;
 
   AnimationController? _rotationAnimationController;
   Animation<double>? _rotationAnimation;
@@ -84,7 +108,15 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
   @override
   void initState() {
     super.initState();
+    _currentZoom = _initialZoom;
+    LanguageController.instance.addListener(_onLanguageChanged);
     _initialize();
+  }
+
+  void _onLanguageChanged() {
+    if (_useNaverMap) {
+      _scheduleNaverOverlaySync();
+    }
   }
 
   Future<void> _initialize() async {
@@ -113,6 +145,11 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
 
     _evaluateUserLocation(initialPos);
 
+    if (_useNaverMap) {
+      await _preloadDoodleUiImages();
+    }
+
+    if (!mounted) return;
     setState(() {
       _isLoading = false;
     });
@@ -120,15 +157,49 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
     // 3. 실시간 위치 추적 리스너
     _positionStream = LocationService.getPositionStream().listen((pos) {
       _currentPosition = pos;
+      final prevSmokingId = _checkResult?.currentSmokingArea?.id;
+      final prevNonSmokingId = _checkResult?.currentNonSmokingArea?.id;
       _evaluateUserLocation(pos);
+      if (_useNaverMap) {
+        final nextSmokingId = _checkResult?.currentSmokingArea?.id;
+        final nextNonSmokingId = _checkResult?.currentNonSmokingArea?.id;
+        if (prevSmokingId != nextSmokingId || prevNonSmokingId != nextNonSmokingId) {
+          _scheduleNaverOverlaySync();
+        } else {
+          _updateNaverUserLocationOverlay();
+        }
+      }
       _maybeRefreshNearbyAreas(pos);
     });
 
     // 4. 첫 화면 Bounding Box 내 흡연/금연구역 로드 및 전국 지역별 구역 수 요약 캐싱
     _areaService.loadAllDistrictCounts();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _fetchVisibleAreas();
-    });
+    if (!_useNaverMap) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _fetchVisibleAreas();
+      });
+    }
+  }
+
+  Future<void> _preloadDoodleUiImages() async {
+    Future<ui.Image?> decodeAsset(String path) async {
+      try {
+        final data = await rootBundle.load(path);
+        final codec = await ui.instantiateImageCodec(data.buffer.asUint8List());
+        final frame = await codec.getNextFrame();
+        return frame.image;
+      } catch (e) {
+        debugPrint('아이콘 이미지 디코딩 실패 ($path): $e');
+        return null;
+      }
+    }
+
+    final results = await Future.wait([
+      decodeAsset('assets/images/doodle_smoke.png'),
+      decodeAsset('assets/images/doodle_no_smoke.png'),
+    ]);
+    _smokeUiImage = results[0];
+    _noSmokeUiImage = results[1];
   }
 
   // 사용자가 실제로 일정 거리(250m) 이상 이동했을 때만 내 주변 구역 목록 재조회
@@ -173,7 +244,89 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
     });
   }
 
-  // 지도 이동/줌 변경 시 처리 (Debounce 300ms)
+  // 지도 이동/줌 변경 시 공통 처리 (OSM / 네이버 지도 공용)
+  void _handleViewportChanged({
+    required double zoom,
+    required double minLat,
+    required double maxLat,
+    required double minLng,
+    required double maxLng,
+  }) {
+    final prevZoom = _currentZoom;
+    _currentZoom = zoom;
+
+    if (_currentZoom >= _minAreaZoom) {
+      // 1단계: 개별 흡연/금연구역 마커 표시
+      final allCached = _applyCachedVisibleAreasByCoords(
+        minLat: minLat,
+        maxLat: maxLat,
+        minLng: minLng,
+        maxLng: maxLng,
+      );
+
+      if (prevZoom < _minAreaZoom || _visibleRegions.isNotEmpty || _visibleProvinces.isNotEmpty) {
+        setState(() {
+          _visibleRegions = [];
+          _visibleProvinces = [];
+        });
+        if (_useNaverMap) _scheduleNaverOverlaySync();
+      }
+
+      _boundsDebounceTimer?.cancel();
+      if (!allCached) {
+        _boundsDebounceTimer = Timer(const Duration(milliseconds: 150), () {
+          _fetchVisibleAreas();
+        });
+      }
+    } else if (_currentZoom >= _minDistrictZoom) {
+      // 2단계: 시·군·구 클러스터 배지 표시
+      if (_visibleSmokingAreas.isNotEmpty ||
+          _visibleNonSmokingAreas.isNotEmpty ||
+          _visibleProvinces.isNotEmpty ||
+          prevZoom >= _minAreaZoom ||
+          prevZoom < _minDistrictZoom) {
+        setState(() {
+          _visibleSmokingAreas = [];
+          _visibleNonSmokingAreas = [];
+          _visibleProvinces = [];
+        });
+      }
+      _updateVisibleDistrictsByCoords(
+        minLat: minLat,
+        maxLat: maxLat,
+        minLng: minLng,
+        maxLng: maxLng,
+      );
+      _boundsDebounceTimer?.cancel();
+      _boundsDebounceTimer = Timer(const Duration(milliseconds: 250), () {
+        _fetchVisibleDistrictCounts();
+      });
+    } else {
+      // 3단계: 17개 광역시·도 통합 클러스터 배지 표시
+      if (_visibleSmokingAreas.isNotEmpty ||
+          _visibleNonSmokingAreas.isNotEmpty ||
+          _visibleRegions.isNotEmpty ||
+          prevZoom >= _minDistrictZoom) {
+        setState(() {
+          _visibleSmokingAreas = [];
+          _visibleNonSmokingAreas = [];
+          _visibleRegions = [];
+        });
+      }
+      _updateVisibleProvincesByCoords(
+        minLat: minLat,
+        maxLat: maxLat,
+        minLng: minLng,
+        maxLng: maxLng,
+      );
+      _boundsDebounceTimer?.cancel();
+      _boundsDebounceTimer = Timer(const Duration(milliseconds: 250), () {
+        _fetchVisibleDistrictCounts();
+      });
+    }
+  }
+
+  // OSM 지도 이동/줌 변경 시 처리
   void _onMapPositionChanged(MapCamera camera, bool hasGesture) {
     if (hasGesture && _rotationAnimationController?.isAnimating == true) {
       _rotationAnimationController?.stop();
@@ -185,119 +338,129 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
       });
     }
 
-    final prevZoom = _currentZoom;
-    _currentZoom = camera.zoom;
+    final bounds = camera.visibleBounds;
+    _handleViewportChanged(
+      zoom: camera.zoom,
+      minLat: bounds.south,
+      maxLat: bounds.north,
+      minLng: bounds.west,
+      maxLng: bounds.east,
+    );
+  }
 
-    if (_currentZoom >= kMinAreaZoom) {
-      // 1단계 (줌 15.0 이상): 개별 흡연/금연구역 마커 표시
-      // 먼저 타일 캐시에 있는 구역을 디바운스 없이 즉시(0ms) 반영
-      final allCached = _applyCachedVisibleAreas(camera.visibleBounds);
+  // 네이버 지도 카메라 회전 중 나침반 실시간 갱신
+  void _onNaverCameraChange(NCameraUpdateReason reason, bool animated) {
+    final controller = _naverMapController;
+    if (controller == null || _isReadingNaverBearing) return;
+    _isReadingNaverBearing = true;
+    controller.getCameraPosition().then((pos) {
+      if (!mounted) return;
+      final nextRotation = -pos.bearing;
+      if ((_currentRotation - nextRotation).abs() > 0.5) {
+        setState(() {
+          _currentRotation = nextRotation;
+        });
+      }
+    }).catchError((_) {}).whenComplete(() {
+      _isReadingNaverBearing = false;
+    });
+  }
 
-      if (prevZoom < kMinAreaZoom || _visibleRegions.isNotEmpty || _visibleProvinces.isNotEmpty) {
+  // 네이버 지도 카메라 정지 시 화면 영역 기반 마커/클러스터 갱신
+  Future<void> _onNaverCameraIdle() async {
+    final controller = _naverMapController;
+    if (controller == null || !mounted) return;
+    try {
+      final pos = await controller.getCameraPosition();
+      final bounds = await controller.getContentBounds();
+      if (!mounted) return;
+
+      final nextRotation = -pos.bearing;
+      if ((_currentRotation - nextRotation).abs() > 0.1) {
         setState(() {
-          _visibleRegions = [];
-          _visibleProvinces = [];
+          _currentRotation = nextRotation;
         });
       }
 
-      _boundsDebounceTimer?.cancel();
-      // 현재 화면의 모든 타일이 이미 캐시에 있다면 네트워크 요청 자체를 생략!
-      if (!allCached) {
-        _boundsDebounceTimer = Timer(const Duration(milliseconds: 150), () {
-          _fetchVisibleAreas();
-        });
-      }
-    } else if (_currentZoom >= kMinDistrictZoom) {
-      // 2단계 (줌 11.0 이상 ~ 15.0 미만): 시·군·구 클러스터 배지 표시
-      if (_visibleSmokingAreas.isNotEmpty ||
-          _visibleNonSmokingAreas.isNotEmpty ||
-          _visibleProvinces.isNotEmpty ||
-          prevZoom >= kMinAreaZoom ||
-          prevZoom < kMinDistrictZoom) {
-        setState(() {
-          _visibleSmokingAreas = [];
-          _visibleNonSmokingAreas = [];
-          _visibleProvinces = [];
-        });
-      }
-      _updateVisibleDistrictsImmediate(camera);
-      _boundsDebounceTimer?.cancel();
-      _boundsDebounceTimer = Timer(const Duration(milliseconds: 250), () {
-        _fetchVisibleDistrictCounts();
-      });
-    } else {
-      // 3단계 (줌 11.0 미만): 17개 광역시·도 통합 클러스터 배지 표시
-      if (_visibleSmokingAreas.isNotEmpty ||
-          _visibleNonSmokingAreas.isNotEmpty ||
-          _visibleRegions.isNotEmpty ||
-          prevZoom >= kMinDistrictZoom) {
-        setState(() {
-          _visibleSmokingAreas = [];
-          _visibleNonSmokingAreas = [];
-          _visibleRegions = [];
-        });
-      }
-      _updateVisibleProvincesImmediate(camera);
-      _boundsDebounceTimer?.cancel();
-      _boundsDebounceTimer = Timer(const Duration(milliseconds: 250), () {
-        _fetchVisibleDistrictCounts();
-      });
+      _handleViewportChanged(
+        zoom: pos.zoom,
+        minLat: bounds.southLatitude,
+        maxLat: bounds.northLatitude,
+        minLng: bounds.westLongitude,
+        maxLng: bounds.eastLongitude,
+      );
+    } catch (e) {
+      debugPrint('NaverMap 카메라 상태 조회 오류: $e');
     }
   }
 
-  void _updateVisibleDistrictsImmediate(MapCamera camera) {
-    final bounds = camera.visibleBounds;
-
+  void _updateVisibleDistrictsByCoords({
+    required double minLat,
+    required double maxLat,
+    required double minLng,
+    required double maxLng,
+  }) {
     final inView = kKoreaDistricts.where((d) {
-      return d.latitude >= bounds.south &&
-          d.latitude <= bounds.north &&
-          d.longitude >= bounds.west &&
-          d.longitude <= bounds.east;
+      return d.latitude >= minLat &&
+          d.latitude <= maxLat &&
+          d.longitude >= minLng &&
+          d.longitude <= maxLng;
     }).toList();
 
     setState(() {
       _visibleRegions = inView;
     });
+    if (_useNaverMap) _scheduleNaverOverlaySync();
   }
 
-  void _updateVisibleProvincesImmediate(MapCamera camera) {
-    final bounds = camera.visibleBounds;
-
+  void _updateVisibleProvincesByCoords({
+    required double minLat,
+    required double maxLat,
+    required double minLng,
+    required double maxLng,
+  }) {
     final inView = kKoreaProvinces.where((p) {
-      return p.latitude >= bounds.south &&
-          p.latitude <= bounds.north &&
-          p.longitude >= bounds.west &&
-          p.longitude <= bounds.east;
+      return p.latitude >= minLat &&
+          p.latitude <= maxLat &&
+          p.longitude >= minLng &&
+          p.longitude <= maxLng;
     }).toList();
 
     setState(() {
       _visibleProvinces = inView;
     });
+    if (_useNaverMap) _scheduleNaverOverlaySync();
   }
 
   Future<void> _fetchVisibleDistrictCounts() async {
-    if (_currentZoom >= kMinAreaZoom) return;
+    if (_currentZoom >= _minAreaZoom) return;
     if (_areaService.cachedRegionCounts.length >= kKoreaDistricts.length) return;
 
     final loaded = await _areaService.loadAllDistrictCounts();
-    if (loaded && mounted && _currentZoom < kMinAreaZoom) {
+    if (loaded && mounted && _currentZoom < _minAreaZoom) {
       setState(() {});
+      if (_useNaverMap) _scheduleNaverOverlaySync();
     }
   }
 
   // 현재 필터 기준으로 캐시된 타일 데이터를 즉시(0ms) 화면에 반영
   // 반환값: 필요한 모든 타일이 이미 캐시에 존재하는지 여부
-  bool _applyCachedVisibleAreas(LatLngBounds bounds) {
+  bool _applyCachedVisibleAreasByCoords({
+    required double minLat,
+    required double maxLat,
+    required double minLng,
+    required double maxLng,
+  }) {
     final needSmoking = _currentFilter != AreaFilterType.nonSmokingOnly;
     final needNonSmoking = _currentFilter != AreaFilterType.smokingOnly;
 
     final smokingCache = needSmoking
         ? _areaService.getCachedAreasInBounds(
             isNonSmoking: false,
-            minLat: bounds.south,
-            maxLat: bounds.north,
-            minLng: bounds.west,
-            maxLng: bounds.east,
+            minLat: minLat,
+            maxLat: maxLat,
+            minLng: minLng,
+            maxLng: maxLng,
             limit: 150,
           )
         : (areas: _visibleSmokingAreas, allTilesCached: true);
@@ -305,10 +468,10 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
     final nonSmokingCache = needNonSmoking
         ? _areaService.getCachedAreasInBounds(
             isNonSmoking: true,
-            minLat: bounds.south,
-            maxLat: bounds.north,
-            minLng: bounds.west,
-            maxLng: bounds.east,
+            minLat: minLat,
+            maxLat: maxLat,
+            minLng: minLng,
+            maxLng: maxLng,
             limit: 150,
           )
         : (areas: _visibleNonSmokingAreas, allTilesCached: true);
@@ -320,20 +483,45 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
         if (needSmoking) _visibleSmokingAreas = smokingCache.areas;
         if (needNonSmoking) _visibleNonSmokingAreas = nonSmokingCache.areas;
       });
+      if (_useNaverMap) _scheduleNaverOverlaySync();
     }
 
     return smokingCache.allTilesCached && nonSmokingCache.allTilesCached;
   }
 
+  Future<({double minLat, double maxLat, double minLng, double maxLng})?>
+      _getCurrentViewportCoords() async {
+    if (_useNaverMap) {
+      final controller = _naverMapController;
+      if (controller == null) return null;
+      final bounds = await controller.getContentBounds();
+      return (
+        minLat: bounds.southLatitude,
+        maxLat: bounds.northLatitude,
+        minLng: bounds.westLongitude,
+        maxLng: bounds.eastLongitude,
+      );
+    }
+    final bounds = _mapController.camera.visibleBounds;
+    return (
+      minLat: bounds.south,
+      maxLat: bounds.north,
+      minLng: bounds.west,
+      maxLng: bounds.east,
+    );
+  }
+
   Future<void> _fetchVisibleAreas() async {
-    if (_currentZoom < kMinAreaZoom) return;
+    if (_currentZoom < _minAreaZoom) return;
 
     final seq = ++_viewportFetchSeq;
-    final bounds = _mapController.camera.visibleBounds;
-    final minLat = bounds.south;
-    final maxLat = bounds.north;
-    final minLng = bounds.west;
-    final maxLng = bounds.east;
+    final coords = await _getCurrentViewportCoords();
+    if (coords == null || !mounted) return;
+
+    final minLat = coords.minLat;
+    final maxLat = coords.maxLat;
+    final minLng = coords.minLng;
+    final maxLng = coords.maxLng;
 
     final needSmoking = _currentFilter != AreaFilterType.nonSmokingOnly;
     final needNonSmoking = _currentFilter != AreaFilterType.smokingOnly;
@@ -360,11 +548,12 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
     ]);
 
     // 최신 요청이 아니면(이미 지도가 다른 곳으로 이동했으면) 무시
-    if (mounted && _currentZoom >= kMinAreaZoom && seq == _viewportFetchSeq) {
+    if (mounted && _currentZoom >= _minAreaZoom && seq == _viewportFetchSeq) {
       setState(() {
         if (needSmoking) _visibleSmokingAreas = futures[0];
         if (needNonSmoking) _visibleNonSmokingAreas = futures[1];
       });
+      if (_useNaverMap) _scheduleNaverOverlaySync();
     }
   }
 
@@ -375,8 +564,23 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
       _visibleRegions = [];
       _visibleProvinces = [];
     });
+    if (_useNaverMap) {
+      final update = NCameraUpdate.scrollAndZoomTo(
+        target: NLatLng(target.latitude, target.longitude),
+        zoom: zoom,
+      )..setAnimation(duration: const Duration(milliseconds: 350));
+      _naverMapController?.updateCamera(update);
+      return;
+    }
+
     _mapController.move(target, zoom);
-    final allCached = _applyCachedVisibleAreas(_mapController.camera.visibleBounds);
+    final bounds = _mapController.camera.visibleBounds;
+    final allCached = _applyCachedVisibleAreasByCoords(
+      minLat: bounds.south,
+      maxLat: bounds.north,
+      minLng: bounds.west,
+      maxLng: bounds.east,
+    );
     if (!allCached) {
       _fetchVisibleAreas();
     }
@@ -386,12 +590,33 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
     if (_currentPosition != null) {
       _moveToPointAndLoadAreas(
         LatLng(_currentPosition!.latitude, _currentPosition!.longitude),
-        17.0,
+        _initialZoom,
       );
     }
   }
 
+  void _zoomBy(double delta) {
+    if (_useNaverMap) {
+      final update = NCameraUpdate.zoomBy(delta)
+        ..setAnimation(duration: const Duration(milliseconds: 220));
+      _naverMapController?.updateCamera(update);
+      return;
+    }
+    final currentZoom = _mapController.camera.zoom;
+    _mapController.move(_mapController.camera.center, currentZoom + delta);
+  }
+
   void _resetRotation() {
+    if (_useNaverMap) {
+      final update = NCameraUpdate.withParams(bearing: 0)
+        ..setAnimation(duration: const Duration(milliseconds: 300));
+      _naverMapController?.updateCamera(update);
+      setState(() {
+        _currentRotation = 0.0;
+      });
+      return;
+    }
+
     final startRotation = _mapController.camera.rotation;
 
     double normalizedStart = startRotation % 360.0;
@@ -458,7 +683,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
   }
 
   List<SmokingArea> get _displayedAreas {
-    if (_currentZoom < kMinAreaZoom) return [];
+    if (_currentZoom < _minAreaZoom) return [];
 
     switch (_currentFilter) {
       case AreaFilterType.smokingOnly:
@@ -472,21 +697,25 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
 
   @override
   void dispose() {
+    LanguageController.instance.removeListener(_onLanguageChanged);
     _boundsDebounceTimer?.cancel();
     _positionStream?.cancel();
     _rotationAnimationController?.dispose();
+    _smokeUiImage?.dispose();
+    _noSmokeUiImage?.dispose();
     _mapController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final userPos = _currentPosition;
     final userLatLng = userPos != null
         ? LatLng(userPos.latitude, userPos.longitude)
         : const LatLng(35.90682384, 128.62055516);
 
-    final isClusterMode = _currentZoom < kMinAreaZoom;
+    final isClusterMode = _currentZoom < _minAreaZoom;
 
     return Scaffold(
       backgroundColor: SketchColors.paper,
@@ -499,7 +728,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                     const CircularProgressIndicator(color: SketchColors.ink),
                     const SizedBox(height: 14),
                     Text(
-                      '지도를 그리는 중...',
+                      s.drawingMap,
                       style: SketchTextStyles.title(size: 22),
                     ),
                   ],
@@ -509,7 +738,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
           : Stack(
               children: [
                 // 1. 메인 지도 (전체화면)
-                _buildMapView(userLatLng),
+                _buildMapView(userLatLng, s),
 
                 // 2. 상단 상태 배너 & 손그림 필터 칩
                 Positioned(
@@ -537,14 +766,14 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                                   if (targetArea != null) {
                                     _moveToPointAndLoadAreas(
                                       LatLng(targetArea.latitude, targetArea.longitude),
-                                      17.5,
+                                      _useNaverMap ? 16.5 : 17.5,
                                     );
                                     _showAreaDetails(targetArea);
                                   }
                                 },
                               ),
                               const SizedBox(height: 10),
-                              _buildFilterChips(),
+                              _buildFilterChips(s),
                             ],
                           ),
                         ),
@@ -553,60 +782,73 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                   ),
                 ),
 
-                // 3. 지도를 축소했을 때 손그림 안내 말풍선
+                // 3. 지도를 축소했을 때 손그림 안내 말풍선 (하단 시스템 네비게이션 바 & 네이버 로고 겹침 방지)
                 if (isClusterMode)
                   Positioned(
-                    bottom: 24,
+                    bottom: _useNaverMap ? 52 : 24,
                     left: 16,
                     right: 84,
-                    child: Align(
-                      alignment: Alignment.bottomLeft,
-                      child: Transform.rotate(
-                        angle: -0.012,
-                        child: SketchBox(
-                          fillColor: SketchColors.paperWarm,
-                          borderColor: SketchColors.ink,
-                          shadowColor: SketchColors.ink,
-                          strokeWidth: 2.0,
-                          cornerRadius: 16,
-                          shadowOffset: const Offset(3, 3.5),
-                          seed: 205,
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const SketchIcon(
-                                glyph: SketchGlyph.touch,
-                                size: 18,
-                                color: SketchColors.smokeAmber,
-                                strokeWidth: 2.2,
-                              ),
-                              const SizedBox(width: 7),
-                              Flexible(
-                                child: Text(
-                                  _currentZoom < kMinDistrictZoom
-                                      ? '시·도 스티커를 누르면 시·군·구로 확대돼요!'
-                                      : '시·군·구 스티커를 누르면 구역이 보여요!',
-                                  style: SketchTextStyles.label(
-                                    size: 14.5,
-                                    color: SketchColors.ink,
+                    child: SafeArea(
+                      top: false,
+                      child: Align(
+                        alignment: Alignment.bottomLeft,
+                        child: Transform.rotate(
+                          angle: -0.012,
+                          child: SketchBox(
+                            fillColor: SketchColors.paperWarm,
+                            borderColor: SketchColors.ink,
+                            shadowColor: SketchColors.ink,
+                            strokeWidth: 2.0,
+                            cornerRadius: 16,
+                            shadowOffset: const Offset(3, 3.5),
+                            seed: 205,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const SketchIcon(
+                                  glyph: SketchGlyph.touch,
+                                  size: 18,
+                                  color: SketchColors.smokeAmber,
+                                  strokeWidth: 2.2,
+                                ),
+                                const SizedBox(width: 7),
+                                Flexible(
+                                  child: Text(
+                                    _currentZoom < _minDistrictZoom
+                                        ? s.hintProvinceSticker
+                                        : s.hintDistrictSticker,
+                                    style: SketchTextStyles.label(
+                                      size: 14.5,
+                                      color: SketchColors.ink,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
 
-                // 4. 방위 정렬(손그림 나침반) 버튼 (SafeArea 상단 여백 반영해 노치 기기 겹침 방지)
+                // 4. 우측 상단 컨트롤: 방위 정렬(손그림 나침반) + 한/영 언어 전환 버튼
                 Positioned(
                   top: MediaQuery.paddingOf(context).top + 148,
                   right: 16,
-                  child: Tooltip(
-                    message: '북쪽 맞추기',
-                    child: _buildCompassButton(),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Tooltip(
+                        message: s.tooltipNorth,
+                        child: _buildCompassButton(),
+                      ),
+                      const SizedBox(height: 10),
+                      Tooltip(
+                        message: s.tooltipLanguage,
+                        child: _buildLanguageButton(s),
+                      ),
+                    ],
                   ),
                 ),
 
@@ -620,7 +862,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Tooltip(
-                          message: '확대',
+                          message: s.tooltipZoomIn,
                           child: SketchCircle(
                             size: 46,
                             fillColor: SketchColors.paper,
@@ -628,10 +870,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                             strokeWidth: 2.2,
                             shadowOffset: const Offset(2.5, 3),
                             seed: 301,
-                            onTap: () {
-                              final currentZoom = _mapController.camera.zoom;
-                              _mapController.move(_mapController.camera.center, currentZoom + 1);
-                            },
+                            onTap: () => _zoomBy(1),
                             child: const SketchIcon(
                               glyph: SketchGlyph.plus,
                               size: 20,
@@ -642,7 +881,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                         ),
                         const SizedBox(height: 10),
                         Tooltip(
-                          message: '축소',
+                          message: s.tooltipZoomOut,
                           child: SketchCircle(
                             size: 46,
                             fillColor: SketchColors.paper,
@@ -650,10 +889,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                             strokeWidth: 2.2,
                             shadowOffset: const Offset(2.5, 3),
                             seed: 302,
-                            onTap: () {
-                              final currentZoom = _mapController.camera.zoom;
-                              _mapController.move(_mapController.camera.center, currentZoom - 1);
-                            },
+                            onTap: () => _zoomBy(-1),
                             child: const SketchIcon(
                               glyph: SketchGlyph.minus,
                               size: 20,
@@ -664,7 +900,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                         ),
                         const SizedBox(height: 12),
                         Tooltip(
-                          message: '내 위치로 이동',
+                          message: s.tooltipMyLocation,
                           child: SketchCircle(
                             size: 56,
                             fillColor: SketchColors.smokeYellow,
@@ -690,7 +926,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
     );
   }
 
-  Widget _buildFilterChips() {
+  Widget _buildFilterChips(AppStrings s) {
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       clipBehavior: Clip.none,
@@ -700,7 +936,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             _buildChip(
-              label: '전체보기',
+              label: s.filterAll,
               filterType: AreaFilterType.all,
               selectedFill: SketchColors.ink,
               selectedText: SketchColors.paper,
@@ -710,7 +946,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
             ),
             const SizedBox(width: 10),
             _buildChip(
-              label: '흡연구역',
+              label: s.filterSmoking,
               iconAsset: 'assets/images/doodle_smoke.png',
               filterType: AreaFilterType.smokingOnly,
               selectedFill: SketchColors.smokeYellow,
@@ -721,7 +957,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
             ),
             const SizedBox(width: 10),
             _buildChip(
-              label: '금연구역',
+              label: s.filterNonSmoking,
               iconAsset: 'assets/images/doodle_no_smoke.png',
               filterType: AreaFilterType.nonSmokingOnly,
               selectedFill: SketchColors.noSmokeFill,
@@ -759,16 +995,26 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
         doubleStroke: isSelected,
         seed: seed,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        onTap: () {
+        onTap: () async {
           setState(() {
             _currentFilter = filterType;
           });
           // 필터 전환 시 아직 불러오지 않은 테이블 데이터가 있으면 즉시 조회
-          if (_currentZoom >= kMinAreaZoom) {
-            final allCached = _applyCachedVisibleAreas(_mapController.camera.visibleBounds);
-            if (!allCached) {
-              _fetchVisibleAreas();
+          if (_currentZoom >= _minAreaZoom) {
+            final coords = await _getCurrentViewportCoords();
+            if (coords != null && mounted) {
+              final allCached = _applyCachedVisibleAreasByCoords(
+                minLat: coords.minLat,
+                maxLat: coords.maxLat,
+                minLng: coords.minLng,
+                maxLng: coords.maxLng,
+              );
+              if (!allCached) {
+                _fetchVisibleAreas();
+              }
             }
+          } else if (_useNaverMap) {
+            _scheduleNaverOverlaySync();
           }
         },
         child: Row(
@@ -797,11 +1043,423 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
     );
   }
 
-  Widget _buildMapView(LatLng userLatLng) {
+  Widget _buildNaverMapView(LatLng userLatLng, AppStrings s) {
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    return NaverMap(
+      options: NaverMapViewOptions(
+        initialCameraPosition: NCameraPosition(
+          target: NLatLng(userLatLng.latitude, userLatLng.longitude),
+          zoom: _initialZoom,
+        ),
+        minZoom: 5.5,
+        maxZoom: 20.0,
+        locale: s.isEnglish ? const NLocale('en') : const NLocale('ko'),
+        scaleBarEnable: false,
+        locationButtonEnable: false,
+        compassEnable: false,
+        indoorLevelPickerEnable: false,
+        consumeSymbolTapEvents: false,
+        logoAlign: NLogoAlign.leftBottom,
+        contentPadding: EdgeInsets.only(bottom: bottomInset),
+      ),
+      onMapReady: (controller) async {
+        _naverMapController = controller;
+        _scheduleNaverOverlaySync();
+        await _onNaverCameraIdle();
+      },
+      onCameraChange: _onNaverCameraChange,
+      onCameraIdle: _onNaverCameraIdle,
+    );
+  }
+
+  void _scheduleNaverOverlaySync() {
+    if (!_useNaverMap || _naverMapController == null) return;
+    if (_naverOverlaySyncScheduled) return;
+    _naverOverlaySyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _naverOverlaySyncScheduled = false;
+      if (mounted) {
+        _syncNaverOverlays();
+      }
+    });
+  }
+
+  Future<void> _ensureBaseNaverIcons() async {
+    if (_baseNaverIcons.isNotEmpty || !mounted) return;
+
+    Future<NOverlayImage> renderIcon(Widget child, Size size) {
+      return NOverlayImage.fromWidget(
+        widget: Material(
+          type: MaterialType.transparency,
+          child: Center(child: child),
+        ),
+        size: size,
+        context: context,
+      );
+    }
+
+    Widget buildAreaCircle({
+      required bool isNonSmoking,
+      required bool isCurrent,
+    }) {
+      final borderColor = isNonSmoking
+          ? (isCurrent ? SketchColors.noSmokeDark : SketchColors.noSmokeRed)
+          : (isCurrent ? SketchColors.safeGreen : SketchColors.smokeAmber);
+      final fillColor = isCurrent
+          ? (isNonSmoking ? SketchColors.noSmokeFill : SketchColors.safeFill)
+          : SketchColors.paper;
+      final uiImg = isNonSmoking ? _noSmokeUiImage : _smokeUiImage;
+      final fallbackIcon = isNonSmoking ? Icons.smoke_free : Icons.smoking_rooms;
+
+      return SketchCircle(
+        size: isCurrent ? 48 : 42,
+        fillColor: fillColor,
+        borderColor: borderColor,
+        shadowColor: SketchColors.ink,
+        strokeWidth: isCurrent ? 2.8 : 2.1,
+        shadowOffset: const Offset(2, 2.5),
+        seed: (isNonSmoking ? 700 : 800) + (isCurrent ? 1 : 0),
+        child: Padding(
+          padding: const EdgeInsets.all(5),
+          child: uiImg != null
+              ? RawImage(image: uiImg, fit: BoxFit.contain)
+              : Icon(fallbackIcon, color: borderColor, size: 20),
+        ),
+      );
+    }
+
+    _baseNaverIcons['smoke'] = await renderIcon(
+      buildAreaCircle(isNonSmoking: false, isCurrent: false),
+      const Size(48, 48),
+    );
+    if (!mounted) return;
+    _baseNaverIcons['smoke_current'] = await renderIcon(
+      buildAreaCircle(isNonSmoking: false, isCurrent: true),
+      const Size(54, 54),
+    );
+    if (!mounted) return;
+    _baseNaverIcons['no_smoke'] = await renderIcon(
+      buildAreaCircle(isNonSmoking: true, isCurrent: false),
+      const Size(48, 48),
+    );
+    if (!mounted) return;
+    _baseNaverIcons['no_smoke_current'] = await renderIcon(
+      buildAreaCircle(isNonSmoking: true, isCurrent: true),
+      const Size(54, 54),
+    );
+    if (!mounted) return;
+    _baseNaverIcons['user'] = await renderIcon(
+      _buildUserLocationMarker(),
+      const Size(46, 46),
+    );
+  }
+
+  Future<NOverlayImage> _getOrCreateClusterNaverIcon({
+    required String cacheKey,
+    required String label,
+    required bool isProvince,
+    required int? smokingCount,
+    required int? nonSmokingCount,
+    required int seed,
+  }) async {
+    final existing = _clusterNaverIconCache[cacheKey];
+    if (existing != null) return existing;
+
+    final borderColor = switch (_currentFilter) {
+      AreaFilterType.smokingOnly => SketchColors.smokeAmber,
+      AreaFilterType.nonSmokingOnly => SketchColors.noSmokeRed,
+      AreaFilterType.all => SketchColors.ink,
+    };
+
+    Widget buildMiniIcon(ui.Image? img, Color fallbackColor) {
+      if (img != null) {
+        return SizedBox(
+          width: 14,
+          height: 14,
+          child: RawImage(image: img, fit: BoxFit.contain),
+        );
+      }
+      return Container(
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(color: fallbackColor, shape: BoxShape.circle),
+      );
+    }
+
+    Widget countContent;
+    if (smokingCount == null || nonSmokingCount == null) {
+      countContent = Text(
+        '···',
+        style: SketchTextStyles.label(size: 13, color: SketchColors.inkMuted),
+      );
+    } else {
+      switch (_currentFilter) {
+        case AreaFilterType.smokingOnly:
+          countContent = Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              buildMiniIcon(_smokeUiImage, SketchColors.smokeAmber),
+              const SizedBox(width: 3),
+              Text(
+                _formatCount(smokingCount),
+                style: SketchTextStyles.label(size: 13.5, color: SketchColors.smokeAmber),
+              ),
+            ],
+          );
+          break;
+        case AreaFilterType.nonSmokingOnly:
+          countContent = Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              buildMiniIcon(_noSmokeUiImage, SketchColors.noSmokeRed),
+              const SizedBox(width: 3),
+              Text(
+                _formatCount(nonSmokingCount),
+                style: SketchTextStyles.label(size: 13.5, color: SketchColors.noSmokeRed),
+              ),
+            ],
+          );
+          break;
+        case AreaFilterType.all:
+          countContent = Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              buildMiniIcon(_smokeUiImage, SketchColors.smokeAmber),
+              const SizedBox(width: 2),
+              Text(
+                _formatCount(smokingCount),
+                style: SketchTextStyles.label(size: 13, color: SketchColors.smokeAmber),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 3),
+                child: Text(
+                  '/',
+                  style: SketchTextStyles.label(size: 12, color: SketchColors.inkLight),
+                ),
+              ),
+              buildMiniIcon(_noSmokeUiImage, SketchColors.noSmokeRed),
+              const SizedBox(width: 2),
+              Text(
+                _formatCount(nonSmokingCount),
+                style: SketchTextStyles.label(size: 13, color: SketchColors.noSmokeRed),
+              ),
+            ],
+          );
+          break;
+      }
+    }
+
+    final badgeWidget = Material(
+      type: MaterialType.transparency,
+      child: Center(
+        child: SketchBox(
+          fillColor: isProvince ? SketchColors.paper : SketchColors.paperWarm,
+          borderColor: borderColor,
+          shadowColor: SketchColors.ink,
+          strokeWidth: isProvince ? 2.0 : 1.9,
+          cornerRadius: isProvince ? 14 : 13,
+          shadowOffset: isProvince ? const Offset(2.5, 3.0) : const Offset(2, 2.5),
+          doubleStroke: false,
+          seed: seed,
+          padding: EdgeInsets.symmetric(horizontal: isProvince ? 10 : 9, vertical: 5),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: SketchTextStyles.label(
+                  size: isProvince ? 15 : 14.5,
+                  color: SketchColors.ink,
+                ),
+              ),
+              const SizedBox(height: 2),
+              countContent,
+            ],
+          ),
+        ),
+      ),
+    );
+
+    final image = await NOverlayImage.fromWidget(
+      widget: badgeWidget,
+      size: const Size(148, 68),
+      context: context,
+    );
+    _clusterNaverIconCache[cacheKey] = image;
+    return image;
+  }
+
+  Future<void> _updateNaverUserLocationOverlay() async {
+    final controller = _naverMapController;
+    final pos = _currentPosition;
+    if (controller == null || pos == null || !mounted) return;
+    await _ensureBaseNaverIcons();
+    if (!mounted) return;
+    final userIcon = _baseNaverIcons['user'];
+    if (userIcon == null) return;
+
+    final marker = NMarker(
+      id: 'user_location',
+      position: NLatLng(pos.latitude, pos.longitude),
+      icon: userIcon,
+      anchor: const NPoint(0.5, 0.5),
+    );
+    marker.setZIndex(1000);
+    await controller.addOverlay(marker);
+  }
+
+  Future<void> _syncNaverOverlays() async {
+    final controller = _naverMapController;
+    if (controller == null || !mounted) return;
+
+    final seq = ++_naverOverlaySyncSeq;
+    await _ensureBaseNaverIcons();
+    if (!mounted || seq != _naverOverlaySyncSeq) return;
+
+    final overlays = <NAddableOverlay>{};
+    final isEnglish = LanguageController.instance.isEnglish;
+
+    // 1. 내 위치 마커
+    final userPos = _currentPosition;
+    final userIcon = _baseNaverIcons['user'];
+    if (userPos != null && userIcon != null) {
+      final userMarker = NMarker(
+        id: 'user_location',
+        position: NLatLng(userPos.latitude, userPos.longitude),
+        icon: userIcon,
+        anchor: const NPoint(0.5, 0.5),
+      );
+      userMarker.setZIndex(1000);
+      overlays.add(userMarker);
+    }
+
+    final isClusterMode = _currentZoom < _minAreaZoom;
+    final isProvinceMode = _currentZoom < _minDistrictZoom;
+    final isDistrictMode = _currentZoom >= _minDistrictZoom && _currentZoom < _minAreaZoom;
+
+    if (isProvinceMode) {
+      for (final province in _visibleProvinces) {
+        final counts = _areaService.getProvinceCounts(province.sidoKey);
+        final key =
+            'p_${province.sidoKey}_${isEnglish ? "en" : "ko"}_${_currentFilter.name}_${counts?.smokingCount}_${counts?.nonSmokingCount}';
+        final icon = await _getOrCreateClusterNaverIcon(
+          cacheKey: key,
+          label: province.displayName(isEnglish: isEnglish),
+          isProvince: true,
+          smokingCount: counts?.smokingCount,
+          nonSmokingCount: counts?.nonSmokingCount,
+          seed: province.sidoKey.hashCode,
+        );
+        if (!mounted || seq != _naverOverlaySyncSeq) return;
+
+        final marker = NMarker(
+          id: 'prov_${province.sidoKey}',
+          position: NLatLng(province.latitude, province.longitude),
+          icon: icon,
+          anchor: const NPoint(0.5, 0.5),
+        );
+        marker.setOnTapListener((_) {
+          final update = NCameraUpdate.scrollAndZoomTo(
+            target: NLatLng(province.latitude, province.longitude),
+            zoom: province.targetZoom - 1.0,
+          )..setAnimation(duration: const Duration(milliseconds: 350));
+          _naverMapController?.updateCamera(update);
+        });
+        overlays.add(marker);
+      }
+    } else if (isDistrictMode) {
+      for (final region in _visibleRegions) {
+        final counts = _areaService.cachedRegionCounts[region.code];
+        final key =
+            'd_${region.code}_${isEnglish ? "en" : "ko"}_${_currentFilter.name}_${counts?.smokingCount}_${counts?.nonSmokingCount}';
+        final icon = await _getOrCreateClusterNaverIcon(
+          cacheKey: key,
+          label: region.displayName(isEnglish: isEnglish),
+          isProvince: false,
+          smokingCount: counts?.smokingCount,
+          nonSmokingCount: counts?.nonSmokingCount,
+          seed: region.code.hashCode,
+        );
+        if (!mounted || seq != _naverOverlaySyncSeq) return;
+
+        final marker = NMarker(
+          id: 'dist_${region.code}',
+          position: NLatLng(region.latitude, region.longitude),
+          icon: icon,
+          anchor: const NPoint(0.5, 0.5),
+        );
+        marker.setOnTapListener((_) {
+          _moveToPointAndLoadAreas(
+            LatLng(region.latitude, region.longitude),
+            14.5,
+          );
+        });
+        overlays.add(marker);
+      }
+    } else if (!isClusterMode) {
+      for (final area in _displayedAreas) {
+        final isInsideSmoking = _checkResult?.currentSmokingArea?.id == area.id;
+        final isInsideNonSmoking = _checkResult?.currentNonSmokingArea?.id == area.id;
+        final isCurrent = area.isNonSmoking ? isInsideNonSmoking : isInsideSmoking;
+        final typePrefix = area.isNonSmoking ? 'ns' : 's';
+
+        // 원형 유효 반경
+        final circle = NCircleOverlay(
+          id: 'circle_${typePrefix}_${area.id}',
+          center: NLatLng(area.latitude, area.longitude),
+          radius: area.radius,
+          color: area.isNonSmoking
+              ? SketchColors.noSmokeRed.withValues(alpha: isInsideNonSmoking ? 0.36 : 0.16)
+              : (isInsideSmoking
+                  ? SketchColors.safeGreen.withValues(alpha: 0.38)
+                  : SketchColors.smokeYellow.withValues(alpha: 0.32)),
+          outlineColor: area.isNonSmoking
+              ? SketchColors.noSmokeRed
+              : (isInsideSmoking ? SketchColors.safeGreen : SketchColors.smokeAmber),
+          outlineWidth: isCurrent ? 3.0 : 1.8,
+        );
+        overlays.add(circle);
+
+        // 개별 손그림 마커
+        final iconKey = area.isNonSmoking
+            ? (isCurrent ? 'no_smoke_current' : 'no_smoke')
+            : (isCurrent ? 'smoke_current' : 'smoke');
+        final markerIcon = _baseNaverIcons[iconKey];
+        if (markerIcon != null) {
+          final marker = NMarker(
+            id: 'area_${typePrefix}_${area.id}',
+            position: NLatLng(area.latitude, area.longitude),
+            icon: markerIcon,
+            anchor: const NPoint(0.5, 0.5),
+          );
+          if (isCurrent) {
+            marker.setZIndex(500);
+          }
+          marker.setOnTapListener((_) => _showAreaDetails(area));
+          overlays.add(marker);
+        }
+      }
+    }
+
+    if (!mounted || seq != _naverOverlaySyncSeq) return;
+    await controller.clearOverlays();
+    if (!mounted || seq != _naverOverlaySyncSeq) return;
+    if (overlays.isNotEmpty) {
+      await controller.addOverlayAll(overlays);
+    }
+  }
+
+  Widget _buildMapView(LatLng userLatLng, AppStrings s) {
+    if (_useNaverMap) {
+      return _buildNaverMapView(userLatLng, s);
+    }
+
     final displayAreas = _displayedAreas;
-    final isClusterMode = _currentZoom < kMinAreaZoom;
-    final isProvinceMode = _currentZoom < kMinDistrictZoom;
-    final isDistrictMode = _currentZoom >= kMinDistrictZoom && _currentZoom < kMinAreaZoom;
+    final isClusterMode = _currentZoom < _minAreaZoom;
+    final isProvinceMode = _currentZoom < _minDistrictZoom;
+    final isDistrictMode = _currentZoom >= _minDistrictZoom && _currentZoom < _minAreaZoom;
 
     return FlutterMap(
       mapController: _mapController,
@@ -884,10 +1542,10 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                 final counts = _areaService.getProvinceCounts(province.sidoKey);
                 return Marker(
                   point: LatLng(province.latitude, province.longitude),
-                  width: 136,
+                  width: 148,
                   height: 68,
                   rotate: true,
-                  child: _buildProvinceClusterBadge(province, counts),
+                  child: _buildProvinceClusterBadge(province, counts, s),
                 );
               }),
 
@@ -897,10 +1555,10 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
                 final counts = _areaService.cachedRegionCounts[region.code];
                 return Marker(
                   point: LatLng(region.latitude, region.longitude),
-                  width: 130,
+                  width: 148,
                   height: 66,
                   rotate: true,
-                  child: _buildDistrictClusterBadge(region, counts),
+                  child: _buildDistrictClusterBadge(region, counts, s),
                 );
               }),
 
@@ -966,6 +1624,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
   Widget _buildProvinceClusterBadge(
     ProvinceRegion province,
     ({int smokingCount, int nonSmokingCount})? counts,
+    AppStrings s,
   ) {
     final borderColor = switch (_currentFilter) {
       AreaFilterType.smokingOnly => SketchColors.smokeAmber,
@@ -994,7 +1653,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              province.name,
+              province.displayName(isEnglish: s.isEnglish),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: SketchTextStyles.label(
@@ -1024,7 +1683,11 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
   }
 
   // 시·군·구 손그림 스티커 배지 (줌 11.0 ~ 15.0 미만)
-  Widget _buildDistrictClusterBadge(DistrictRegion region, RegionCounts? counts) {
+  Widget _buildDistrictClusterBadge(
+    DistrictRegion region,
+    RegionCounts? counts,
+    AppStrings s,
+  ) {
     final borderColor = switch (_currentFilter) {
       AreaFilterType.smokingOnly => SketchColors.smokeAmber,
       AreaFilterType.nonSmokingOnly => SketchColors.noSmokeRed,
@@ -1052,7 +1715,7 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              region.name,
+              region.displayName(isEnglish: s.isEnglish),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: SketchTextStyles.label(
@@ -1182,6 +1845,26 @@ class _MapScreenState extends State<MapScreen> with SingleTickerProviderStateMix
         child: CustomPaint(
           size: const Size(28, 28),
           painter: _SketchCompassNeedlePainter(),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLanguageButton(AppStrings s) {
+    return SketchCircle(
+      size: 46,
+      fillColor: s.isEnglish ? SketchColors.paperWarm : SketchColors.paper,
+      borderColor: SketchColors.ink,
+      strokeWidth: 2.2,
+      shadowOffset: const Offset(2.5, 3),
+      seed: 502,
+      onTap: LanguageController.instance.toggle,
+      child: Text(
+        s.languageButtonLabel,
+        style: SketchTextStyles.title(
+          size: s.isEnglish ? 20 : 18,
+          color: SketchColors.ink,
+          height: 1.0,
         ),
       ),
     );

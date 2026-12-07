@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../l10n/app_strings.dart';
 import '../services/location_service.dart';
 import '../theme/sketch_theme.dart';
 import 'sketch_widgets.dart';
@@ -26,6 +27,7 @@ class StatusBanner extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
+    final s = AppStrings.of(context);
     final isInsideSmoking = checkResult!.isInsideSmokingArea;
     final isInsideNonSmoking = checkResult!.isInsideNonSmokingArea;
     final currentSmoking = checkResult!.currentSmokingArea;
@@ -44,29 +46,36 @@ class StatusBanner extends StatelessWidget {
     if (isInsideSmoking) {
       paperColor = SketchColors.safeFill;
       accentColor = SketchColors.safeGreen;
-      statusTitle = '여긴 흡연구역 내부예요!';
-      statusSubtitle = currentSmoking?.name ?? '지정 흡연구역';
+      statusTitle = s.insideSmokingTitle;
+      statusSubtitle = currentSmoking != null
+          ? s.displayAreaName(currentSmoking)
+          : s.defaultSmokingName;
       iconAsset = 'assets/images/doodle_smoke.png';
       fallbackIcon = Icons.smoking_rooms;
       hasTarget = currentSmoking != null;
     } else if (isInsideNonSmoking) {
       paperColor = SketchColors.noSmokeFill;
       accentColor = SketchColors.noSmokeRed;
-      statusTitle = '잠깐! 지정 금연구역이에요!';
-      statusSubtitle = '${currentNonSmoking?.name ?? "지정 금연구역"} (과태료 주의)';
+      statusTitle = s.insideNonSmokingTitle;
+      final nonSmokingName = currentNonSmoking != null
+          ? s.displayAreaName(currentNonSmoking)
+          : s.defaultNonSmokingName;
+      statusSubtitle = s.insideNonSmokingSubtitle(nonSmokingName);
       iconAsset = 'assets/images/doodle_no_smoke.png';
       fallbackIcon = Icons.smoke_free;
       hasTarget = currentNonSmoking != null;
     } else {
       paperColor = SketchColors.paperWarm;
       accentColor = SketchColors.ink;
-      statusTitle = '현재 일반 구역이에요';
+      statusTitle = s.generalAreaTitle;
       if (nearestSmoking != null && distSmoking != double.infinity) {
-        statusSubtitle =
-            '내 주변 가까운 흡연구역: ${_formatDistance(distSmoking)} (${nearestSmoking.name})';
+        statusSubtitle = s.nearestSmokingSubtitle(
+          _formatDistance(distSmoking),
+          s.displayAreaName(nearestSmoking),
+        );
         hasTarget = true;
       } else {
-        statusSubtitle = '내 주변에 등록된 흡연구역이 없어요';
+        statusSubtitle = s.noNearbySmoking;
         hasTarget = false;
       }
       iconAsset = 'assets/images/doodle_walker.png';

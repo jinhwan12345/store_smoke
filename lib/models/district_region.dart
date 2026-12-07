@@ -33,11 +33,55 @@ class DistrictRegion {
     final parts = fullName.split(' ');
     return parts.length > 1 ? parts[1] : parts.first;
   }
+
+  static const Map<String, String> _enNameOverrides = {
+    'sejong': 'Sejong',
+    'jb_무주': 'Muju',
+    'gb_예천': 'Yecheon',
+    'gn_goseong': 'Goseong (GN)',
+  };
+
+  static const Map<String, String> _cityPrefixes = {
+    'incheon': 'Incheon',
+    'busan': 'Busan',
+    'daegu': 'Daegu',
+    'daejeon': 'Daejeon',
+    'gwangju': 'Gwangju',
+    'ulsan': 'Ulsan',
+  };
+
+  /// 영문 모드 스티커 표시명 (기존 DB 집계용 `code`는 변경하지 않고 파생)
+  String get enName {
+    final override = _enNameOverrides[code];
+    if (override != null) return override;
+
+    final idx = code.indexOf('_');
+    if (idx == -1 || idx == code.length - 1) return name;
+
+    final prefix = code.substring(0, idx);
+    final rawSlug = code.substring(idx + 1);
+    final capitalized = rawSlug[0].toUpperCase() + rawSlug.substring(1);
+
+    if (name.contains(' ')) {
+      final city = _cityPrefixes[prefix];
+      if (city != null) {
+        return '$city $capitalized';
+      }
+    }
+
+    if (name.endsWith('구')) {
+      return '$capitalized-gu';
+    }
+    return capitalized;
+  }
+
+  String displayName({required bool isEnglish}) => isEnglish ? enName : name;
 }
 
 class ProvinceRegion {
   final String sidoKey;    // 시·도 구분 키 (예: '서울', '경기', '부산')
   final String name;       // 배지 표시명 (예: '서울', '경기', '부산')
+  final String enName;     // 영문 배지 표시명 (예: 'Seoul', 'Gyeonggi', 'Busan')
   final String fullName;   // 전체 행정구역명 (예: '서울특별시', '경기도')
   final double latitude;
   final double longitude;
@@ -46,11 +90,14 @@ class ProvinceRegion {
   const ProvinceRegion({
     required this.sidoKey,
     required this.name,
+    required this.enName,
     required this.fullName,
     required this.latitude,
     required this.longitude,
     this.targetZoom = 11.5,
   });
+
+  String displayName({required bool isEnglish}) => isEnglish ? enName : name;
 }
 
 class RegionCounts {
@@ -69,23 +116,23 @@ class RegionCounts {
 
 /// 전국 17개 광역시·도 대표 좌표 목록 (축소 시 광역 클러스터 배지 표시용)
 const List<ProvinceRegion> kKoreaProvinces = [
-  ProvinceRegion(sidoKey: '서울', name: '서울', fullName: '서울특별시', latitude: 37.5665, longitude: 126.9780, targetZoom: 12.0),
-  ProvinceRegion(sidoKey: '인천', name: '인천', fullName: '인천광역시', latitude: 37.4563, longitude: 126.6322, targetZoom: 11.8),
-  ProvinceRegion(sidoKey: '경기', name: '경기', fullName: '경기도', latitude: 37.2750, longitude: 127.2000, targetZoom: 11.2),
-  ProvinceRegion(sidoKey: '강원', name: '강원', fullName: '강원특별자치도', latitude: 37.7500, longitude: 128.3000, targetZoom: 11.0),
-  ProvinceRegion(sidoKey: '충북', name: '충북', fullName: '충청북도', latitude: 36.8000, longitude: 127.7000, targetZoom: 11.2),
-  ProvinceRegion(sidoKey: '충남', name: '충남', fullName: '충청남도', latitude: 36.5500, longitude: 126.7500, targetZoom: 11.2),
-  ProvinceRegion(sidoKey: '세종', name: '세종', fullName: '세종특별자치시', latitude: 36.5200, longitude: 127.2500, targetZoom: 12.2),
-  ProvinceRegion(sidoKey: '대전', name: '대전', fullName: '대전광역시', latitude: 36.3200, longitude: 127.4000, targetZoom: 12.2),
-  ProvinceRegion(sidoKey: '전북', name: '전북', fullName: '전북특별자치도', latitude: 35.7500, longitude: 127.1500, targetZoom: 11.2),
-  ProvinceRegion(sidoKey: '광주', name: '광주', fullName: '광주광역시', latitude: 35.1600, longitude: 126.8500, targetZoom: 12.2),
-  ProvinceRegion(sidoKey: '전남', name: '전남', fullName: '전라남도', latitude: 34.8000, longitude: 126.9500, targetZoom: 11.0),
-  ProvinceRegion(sidoKey: '경북', name: '경북', fullName: '경상북도', latitude: 36.4500, longitude: 128.7500, targetZoom: 11.0),
-  ProvinceRegion(sidoKey: '대구', name: '대구', fullName: '대구광역시', latitude: 35.8700, longitude: 128.5900, targetZoom: 12.0),
-  ProvinceRegion(sidoKey: '울산', name: '울산', fullName: '울산광역시', latitude: 35.5500, longitude: 129.3100, targetZoom: 12.0),
-  ProvinceRegion(sidoKey: '경남', name: '경남', fullName: '경상남도', latitude: 35.3000, longitude: 128.2500, targetZoom: 11.2),
-  ProvinceRegion(sidoKey: '부산', name: '부산', fullName: '부산광역시', latitude: 35.1600, longitude: 129.0500, targetZoom: 12.0),
-  ProvinceRegion(sidoKey: '제주', name: '제주', fullName: '제주특별자치도', latitude: 33.3800, longitude: 126.5500, targetZoom: 11.2),
+  ProvinceRegion(sidoKey: '서울', name: '서울', enName: 'Seoul', fullName: '서울특별시', latitude: 37.5665, longitude: 126.9780, targetZoom: 12.0),
+  ProvinceRegion(sidoKey: '인천', name: '인천', enName: 'Incheon', fullName: '인천광역시', latitude: 37.4563, longitude: 126.6322, targetZoom: 11.8),
+  ProvinceRegion(sidoKey: '경기', name: '경기', enName: 'Gyeonggi', fullName: '경기도', latitude: 37.2750, longitude: 127.2000, targetZoom: 11.2),
+  ProvinceRegion(sidoKey: '강원', name: '강원', enName: 'Gangwon', fullName: '강원특별자치도', latitude: 37.7500, longitude: 128.3000, targetZoom: 11.0),
+  ProvinceRegion(sidoKey: '충북', name: '충북', enName: 'Chungbuk', fullName: '충청북도', latitude: 36.8000, longitude: 127.7000, targetZoom: 11.2),
+  ProvinceRegion(sidoKey: '충남', name: '충남', enName: 'Chungnam', fullName: '충청남도', latitude: 36.5500, longitude: 126.7500, targetZoom: 11.2),
+  ProvinceRegion(sidoKey: '세종', name: '세종', enName: 'Sejong', fullName: '세종특별자치시', latitude: 36.5200, longitude: 127.2500, targetZoom: 12.2),
+  ProvinceRegion(sidoKey: '대전', name: '대전', enName: 'Daejeon', fullName: '대전광역시', latitude: 36.3200, longitude: 127.4000, targetZoom: 12.2),
+  ProvinceRegion(sidoKey: '전북', name: '전북', enName: 'Jeonbuk', fullName: '전북특별자치도', latitude: 35.7500, longitude: 127.1500, targetZoom: 11.2),
+  ProvinceRegion(sidoKey: '광주', name: '광주', enName: 'Gwangju', fullName: '광주광역시', latitude: 35.1600, longitude: 126.8500, targetZoom: 12.2),
+  ProvinceRegion(sidoKey: '전남', name: '전남', enName: 'Jeonnam', fullName: '전라남도', latitude: 34.8000, longitude: 126.9500, targetZoom: 11.0),
+  ProvinceRegion(sidoKey: '경북', name: '경북', enName: 'Gyeongbuk', fullName: '경상북도', latitude: 36.4500, longitude: 128.7500, targetZoom: 11.0),
+  ProvinceRegion(sidoKey: '대구', name: '대구', enName: 'Daegu', fullName: '대구광역시', latitude: 35.8700, longitude: 128.5900, targetZoom: 12.0),
+  ProvinceRegion(sidoKey: '울산', name: '울산', enName: 'Ulsan', fullName: '울산광역시', latitude: 35.5500, longitude: 129.3100, targetZoom: 12.0),
+  ProvinceRegion(sidoKey: '경남', name: '경남', enName: 'Gyeongnam', fullName: '경상남도', latitude: 35.3000, longitude: 128.2500, targetZoom: 11.2),
+  ProvinceRegion(sidoKey: '부산', name: '부산', enName: 'Busan', fullName: '부산광역시', latitude: 35.1600, longitude: 129.0500, targetZoom: 12.0),
+  ProvinceRegion(sidoKey: '제주', name: '제주', enName: 'Jeju', fullName: '제주특별자치도', latitude: 33.3800, longitude: 126.5500, targetZoom: 11.2),
 ];
 
 final Map<String, DistrictRegion> kDistrictByCode = {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import '../l10n/app_strings.dart';
 import '../services/location_service.dart';
 import '../services/smoking_area_service.dart';
 import '../theme/sketch_theme.dart';
@@ -17,7 +18,6 @@ class SplashScreen extends StatefulWidget {
 class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderStateMixin {
   late AnimationController _fadeController;
   late Animation<double> _fadeAnimation;
-  final String _statusText = '현재 위치를 찾는 중...';
 
   @override
   void initState() {
@@ -84,6 +84,8 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
+
     return Scaffold(
       backgroundColor: SketchColors.paper,
       body: NotebookPaperBackground(
@@ -130,7 +132,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                           ),
                           const SizedBox(height: 18),
                           HighlighterText(
-                            text: '담뱃불좀꺼줄래',
+                            text: s.appTitle,
                             highlightColor: SketchColors.smokeYellow,
                             style: SketchTextStyles.title(
                               size: 36,
@@ -139,7 +141,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            '내 주변 흡연·금연구역 지도',
+                            s.splashSubtitle,
                             style: SketchTextStyles.body(
                               size: 18,
                               color: SketchColors.inkMuted,
@@ -191,14 +193,14 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                                           crossAxisAlignment: CrossAxisAlignment.start,
                                           children: [
                                             Text(
-                                              '잠깐! 건강 경고!',
+                                              s.healthWarningTitle,
                                               style: SketchTextStyles.title(
                                                 size: 22,
                                                 color: SketchColors.noSmokeRed,
                                               ),
                                             ),
                                             Text(
-                                              '금연 및 간접흡연 주의',
+                                              s.healthWarningSubtitle,
                                               style: SketchTextStyles.body(
                                                 size: 14,
                                                 color: SketchColors.noSmokeDark,
@@ -217,7 +219,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                                   ),
                                   const SizedBox(height: 10),
                                   Text(
-                                    '흡연은 폐암, 뇌졸중, 심혈관 질환 등\n각종 치명적인 질병의 주요 원인이 됩니다.',
+                                    s.healthWarningBody1,
                                     textAlign: TextAlign.center,
                                     style: SketchTextStyles.body(
                                       size: 16.5,
@@ -228,7 +230,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                                   ),
                                   const SizedBox(height: 8),
                                   Text(
-                                    '비흡연자의 간접흡연 피해를 예방하기 위해\n반드시 지정된 흡연구역에서만 흡연해 주세요.',
+                                    s.healthWarningBody2,
                                     textAlign: TextAlign.center,
                                     style: SketchTextStyles.body(
                                       size: 15,
@@ -250,7 +252,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                                       vertical: 6,
                                     ),
                                     child: Text(
-                                      '금연상담전화 : 국번없이 1544-9030',
+                                      s.quitlineText,
                                       style: SketchTextStyles.label(
                                         size: 15.5,
                                         color: SketchColors.smokeAmber,
@@ -289,7 +291,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                             ),
                             const SizedBox(width: 10),
                             Text(
-                              _statusText,
+                              s.findingLocation,
                               style: SketchTextStyles.body(
                                 size: 17,
                                 color: SketchColors.ink,
